@@ -108,12 +108,10 @@
 	let dragSelStart = $state<number | null>(null);
 	let dragSelEnd = $state<number | null>(null);
 
-	// ── Day-view: event move drag ────────────────────────────────────────────────
-	let evMoving = false;
+	let moveStartY = 0;
+	let wasDragged = false;
 	let evMoveId = $state<string | null>(null);
 	let evMoveDur = $state(0);
-	let evMoveOffset = 0;
-	let evMoveMoved = false;
 	let evMovePreview = $state<number | null>(null);
 
 	// ── Weekly-view: create drag (per column) ───────────────────────────────────
@@ -122,14 +120,6 @@
 	let wkDragSelStart = $state<number | null>(null);
 	let wkDragSelEnd = $state<number | null>(null);
 	let wkDragDayKey = $state<string | null>(null);
-
-	// ── Weekly-view: event move drag ─────────────────────────────────────────────
-	let wkEvMoving = false;
-	let wkEvMoveId = $state<string | null>(null);
-	let wkEvMoveDur = $state(0);
-	let wkEvMoveOffset = 0;
-	let wkEvMoveMoved = false;
-	let wkEvMovePreview = $state<number | null>(null);
 
 	// ── Holidays ─────────────────────────────────────────────────────────────────
 	const officialHolidays = [
@@ -219,14 +209,6 @@
 		});
 	};
 	const calendarDays = () => monthMiniDays(currentDate);
-	const dayColorStyle = (d: Date) => {
-		const colors = [...new Set(eventsForDay(d).map(e => typeColor(e.type_id)))];
-		if (colors.length === 0) return '';
-		if (colors.length === 1) return `background:${colors[0]}`;
-		const step = 100 / colors.length;
-		const stops = colors.map((c, i) => `${c} ${i * step}%, ${c} ${(i + 1) * step}%`).join(', ');
-		return `background: linear-gradient(135deg, ${stops})`;
-	};
 	const weekDays7 = () => Array.from({ length: 7 }, (_, i) => {
 		const d = new Date(weekStart); d.setDate(weekStart.getDate() + i); return d;
 	});
@@ -343,8 +325,12 @@
 	const selectEvent = (id: string) => {
 		draftEvent = null;
 		selectedEventId = id;
+		activeTab = 'genel';
 		const ev = events.find(e => e.id === id);
-		if (ev) ensureTypeFields(ev.type_id);
+		if (ev) {
+			clickedDate = ev.event_date;
+			ensureTypeFields(ev.type_id);
+		}
 		loadPayments(id);
 	};
 
@@ -681,43 +667,50 @@
 		tlDragging = false; tlDragStartMins = null; dragSelStart = null; dragSelEnd = null;
 	};
 
-	// ── Day-view: event move drag handlers ───────────────────────────────────────
-	const onEvDayDown = (e: PointerEvent, ev: EventApi) => {
+	// Daily and weekly cards share the same click and drag behavior.
+	function startMove(e: PointerEvent, ev: EventApi) {
 		e.stopPropagation();
-		evMoving = true;
+		if (!e.isPrimary || e.button !== 0) return;
+		moveStartY = e.clientY;
+		wasDragged = false;
 		evMoveId = ev.id;
 		evMoveDur = timeToMins(ev.end_time) - timeToMins(ev.start_time);
-		const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-		evMoveOffset = ((e.clientY - rect.top) / HOUR_H) * 60;
-		evMovePreview = timeToMins(ev.start_time);
-		evMoveMoved = false;
 		(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-	};
-	const onEvDayMove = (e: PointerEvent) => {
-		if (!timelineRef || !evMoving) return;
-		evMoveMoved = true;
-		const m = refToMins(timelineRef, e.clientY);
-		evMovePreview = Math.max(TSTART * 60, Math.min((TEND - 1) * 60, Math.round((m - evMoveOffset) / 15) * 15));
-	};
-	const onEvDayUp = async (ev: EventApi) => {
-		if (evMoving) {
-			if (evMoveMoved && evMovePreview !== null) {
-				const cur = events.find(e => e.id === ev.id);
-				if (cur) {
-					const ns = minsToTime(evMovePreview);
-					const ne = minsToTime(evMovePreview + evMoveDur);
-					events = events.map(e => e.id === ev.id ? { ...e, start_time: ns, end_time: ne } : e);
-					try {
-						const upd = await api.patch<EventApi>(`/events/${ev.id}`, { ...buildPayload(cur), start_time: ns, end_time: ne });
-						events = events.map(e => e.id === upd.id ? upd : e);
-					} catch {}
-				}
-			} else if (!evMoveMoved) {
-				selectedEventId = ev.id;
-			}
+	}
+
+	function previewMove(e: PointerEvent, ev: EventApi) {
+		if (evMoveId !== ev.id || !e.isPrimary) return;
+		const dy = e.clientY - moveStartY;
+		if (!wasDragged && Math.abs(dy) < 6) return;
+		wasDragged = true;
+		const start = timeToMins(ev.start_time) + dy * 60 / HOUR_H;
+		evMovePreview = Math.max(TSTART * 60, Math.min((TEND - 1) * 60, Math.round(start / 15) * 15));
+	}
+
+	function cancelMove() {
+		evMoveId = null;
+		evMovePreview = null;
+	}
+
+	async function finishMove(e: PointerEvent, ev: EventApi) {
+		if (evMoveId !== ev.id || !e.isPrimary) return;
+		const start = evMovePreview;
+		cancelMove();
+		if (start === null || start === timeToMins(ev.start_time)) return;
+		try {
+			const updated = await api.patch<EventApi>(`/events/${ev.id}`, {
+				...buildPayload(ev), start_time: minsToTime(start), end_time: minsToTime(start + evMoveDur)
+			});
+			events = events.map(item => item.id === updated.id ? updated : item);
+		} catch {
+			alert('Davet saati güncellenemedi.');
 		}
-		evMoving = false; evMoveId = null; evMovePreview = null; evMoveMoved = false;
-	};
+	}
+
+	function clickCard(e: MouseEvent, ev: EventApi) {
+		e.stopPropagation();
+		if (e.detail === 0 || !wasDragged) selectEvent(ev.id);
+	}
 
 	// ── Weekly-view: create drag handlers (per column) ───────────────────────────
 	const onWcolDown = (e: PointerEvent, day: Date) => {
@@ -746,43 +739,6 @@
 		wkDragSelStart = null; wkDragSelEnd = null; wkDragDayKey = null;
 	};
 
-	// ── Weekly-view: event move drag handlers ────────────────────────────────────
-	const onWkEvDown = (e: PointerEvent, ev: EventApi) => {
-		e.stopPropagation();
-		wkEvMoving = true;
-		wkEvMoveId = ev.id;
-		wkEvMoveDur = timeToMins(ev.end_time) - timeToMins(ev.start_time);
-		const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-		wkEvMoveOffset = ((e.clientY - rect.top) / HOUR_H) * 60;
-		wkEvMovePreview = timeToMins(ev.start_time);
-		wkEvMoveMoved = false;
-		(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-	};
-	const onWkEvMove = (e: PointerEvent) => {
-		if (!weekScrollRef || !wkEvMoving) return;
-		wkEvMoveMoved = true;
-		const m = refToMins(weekScrollRef, e.clientY);
-		wkEvMovePreview = Math.max(TSTART * 60, Math.min((TEND - 1) * 60, Math.round((m - wkEvMoveOffset) / 15) * 15));
-	};
-	const onWkEvUp = async (ev: EventApi) => {
-		if (wkEvMoving) {
-			if (wkEvMoveMoved && wkEvMovePreview !== null) {
-				const cur = events.find(e => e.id === ev.id);
-				if (cur) {
-					const ns = minsToTime(wkEvMovePreview);
-					const ne = minsToTime(wkEvMovePreview + wkEvMoveDur);
-					events = events.map(e => e.id === ev.id ? { ...e, start_time: ns, end_time: ne } : e);
-					try {
-						const upd = await api.patch<EventApi>(`/events/${ev.id}`, { ...buildPayload(cur), start_time: ns, end_time: ne });
-						events = events.map(e => e.id === upd.id ? upd : e);
-					} catch {}
-				}
-			} else if (!wkEvMoveMoved) {
-				selectedEventId = ev.id;
-			}
-		}
-		wkEvMoving = false; wkEvMoveId = null; wkEvMovePreview = null; wkEvMoveMoved = false;
-	};
 </script>
 
 <svelte:window onkeydown={(e) => { if (e.key === 'Escape' && selectedEvent) closePanel(); }} />
@@ -848,7 +804,7 @@
 							class:selected-day={dateKey(day) === clickedDate}
 							class:today-day={isToday(dateKey(day))}
 							onclick={() => openDayCreate(day)}
-							onkeydown={(e) => e.key === 'Enter' && openDayCreate(day)}
+							onkeydown={(e) => e.target === e.currentTarget && e.key === 'Enter' && openDayCreate(day)}
 							role="button" tabindex="0">
 							<div class="day-top">
 								<strong>{day.getDate()}</strong>
@@ -905,7 +861,7 @@
 										class:wk-selected={dateKey(day) === clickedDate}
 										onclick={() => (clickedDate = dateKey(day))}
 										onkeydown={(e) => {
-											if (e.key === 'Enter' || e.key === ' ') {
+											if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
 												e.preventDefault();
 												clickedDate = dateKey(day);
 											}
@@ -921,18 +877,20 @@
 											</div>
 										{/if}
 										{#each dayEvs as ev}
-											{@const isMoving = wkEvMoveId === ev.id}
-											{@const startM = isMoving && wkEvMovePreview !== null ? wkEvMovePreview : timeToMins(ev.start_time)}
-											{@const dur = isMoving ? wkEvMoveDur : timeToMins(ev.end_time) - timeToMins(ev.start_time)}
+											{@const isMoving = evMoveId === ev.id && evMovePreview !== null}
+											{@const startM = isMoving && evMovePreview !== null ? evMovePreview : timeToMins(ev.start_time)}
+											{@const dur = isMoving ? evMoveDur : timeToMins(ev.end_time) - timeToMins(ev.start_time)}
 											{@const evTop = minsToY(startM)}
 											{@const evH = Math.max(52, minsToY(startM + dur) - minsToY(startM))}
 											{@const lo = isMoving ? { col: 0, total: 1 } : (colLayout.get(ev.id) ?? { col: 0, total: 1 })}
 											<button class="wk-ev" class:ev-moving={isMoving}
 												type="button"
 												style="top:{evTop}px; height:{evH}px; left:calc({(lo.col / lo.total) * 100}% + 2px); right:calc({((lo.total - lo.col - 1) / lo.total) * 100}% + 2px); --type:{typeColor(ev.type_id)}; --pay:{paymentColor(ev)}"
-												onpointerdown={(e) => onWkEvDown(e, ev)}
-												onpointermove={(e) => onWkEvMove(e)}
-												onpointerup={() => onWkEvUp(ev)}>
+												onpointerdown={(e) => startMove(e, ev)}
+												onpointermove={(e) => previewMove(e, ev)}
+												onpointerup={(e) => finishMove(e, ev)}
+												onpointercancel={cancelMove}
+												onclick={(e) => clickCard(e, ev)}>
 												<b>{ev.title}</b>
 												<span>{minsToTime(startM)}</span>
 											</button>
@@ -969,7 +927,7 @@
 									</div>
 								{/if}
 								{#each dayViewEvents as ev}
-									{@const isMoving = evMoveId === ev.id}
+									{@const isMoving = evMoveId === ev.id && evMovePreview !== null}
 									{@const startM = isMoving && evMovePreview !== null ? evMovePreview : timeToMins(ev.start_time)}
 									{@const dur = isMoving ? evMoveDur : timeToMins(ev.end_time) - timeToMins(ev.start_time)}
 									{@const evTop = minsToY(startM)}
@@ -978,9 +936,11 @@
 									<button class="day-ev" class:ev-moving={isMoving}
 										type="button"
 										style="top:{evTop}px; height:{evH}px; left:calc({(lo.col / lo.total) * 100}% + 2px); right:calc({((lo.total - lo.col - 1) / lo.total) * 100}% + 2px); --type:{typeColor(ev.type_id)}; --pay:{paymentColor(ev)}"
-										onpointerdown={(e) => onEvDayDown(e, ev)}
-										onpointermove={(e) => onEvDayMove(e)}
-										onpointerup={() => onEvDayUp(ev)}>
+										onpointerdown={(e) => startMove(e, ev)}
+										onpointermove={(e) => previewMove(e, ev)}
+										onpointerup={(e) => finishMove(e, ev)}
+										onpointercancel={cancelMove}
+										onclick={(e) => clickCard(e, ev)}>
 										<b>{ev.title}</b>
 										<span>{minsToTime(startM)}–{minsToTime(startM + dur)} · {typeName(ev.type_id)}</span>
 									</button>
@@ -1003,13 +963,20 @@
 							<div class="mini-weekday-row">{#each weekDayNames as d}<span>{d[0]}</span>{/each}</div>
 							<div class="mini-grid">
 								{#each monthMiniDays(month) as day}
-									<!-- svelte-ignore a11y_no_static_element_interactions -->
-									<button type="button" class="mini-day"
+									{@const items = eventsForDay(day)}
+									<div class="mini-day" class:busy={items.length > 2}
 										class:mini-muted={day.getMonth() !== month.getMonth()}
-										class:mini-today={isToday(dateKey(day))}
-										style={dayColorStyle(day)}
-										onclick={() => openDayCreate(day)}
-									>{day.getDate()}</button>
+										class:mini-today={isToday(dateKey(day))}>
+										<button type="button" class="mini-create"
+											title="{day.toLocaleDateString('tr-TR')} · Yeni davet"
+											onclick={() => openDayCreate(day)}>{day.getDate()}</button>
+										{#each items as item (item.id)}
+											<button type="button" class="mini-event"
+												style:background={typeColor(item.type_id)}
+												title="{item.start_time} · {item.title || item.full_name || 'Randevu'}"
+												onclick={() => selectEvent(item.id)}></button>
+										{/each}
+									</div>
 								{/each}
 							</div>
 						</div>
@@ -1559,16 +1526,23 @@
 	.tl-line { position: absolute; height: 1px; background: color-mix(in srgb, var(--line) 180%, transparent); }
 	.tl-half { position: absolute; height: 1px; background: color-mix(in srgb, var(--line) 70%, transparent); }
 	/* ── Year view ── */
-	.year-grid { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 0.75rem; }
+	.year-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr)); gap: 0.75rem; }
 	.mini-month { display: flex; flex-direction: column; gap: 0.3rem; padding: 0.6rem; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-strong); }
 	.mini-month-title { font-size: 0.82rem; font-weight: 900; text-align: center; text-transform: capitalize; }
 	.mini-weekday-row, .mini-grid { display: grid; grid-template-columns: repeat(7, minmax(0,1fr)); gap: 2px; }
 	.mini-weekday-row span { text-align: center; font-size: 0.58rem; color: var(--muted); font-weight: 800; }
-	.mini-day { aspect-ratio: 1; min-width: 0; padding: 0; border: none; border-radius: 3px; background: var(--surface); color: var(--muted); font-size: 0.62rem; font-weight: 700; cursor: pointer; }
-	.mini-day:hover { outline: 2px solid var(--accent); outline-offset: -2px; }
+	.mini-day { position: relative; aspect-ratio: 1; min-width: 0; overflow: hidden; border-radius: 4px; background: var(--surface); }
 	.mini-day.mini-muted { opacity: 0.25; }
-	.mini-day.mini-today { box-shadow: inset 0 0 0 2px var(--accent); }
-	.mini-day[style*="background"] { color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,0.5); }
+	.mini-day.mini-today, .mini-day:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
+	.mini-day button { border: 0; padding: 0; cursor: pointer; }
+	.mini-create { position: absolute; inset: 0; background: transparent; color: var(--text); font-size: 0.65rem; font-weight: 800; }
+	.mini-create:hover { background: color-mix(in srgb, var(--accent) 15%, transparent); }
+	.mini-event { position: absolute; inset: 0; clip-path: polygon(0 0, 75% 0, 0 75%); }
+	.mini-day:not(.busy) .mini-event + .mini-event { clip-path: polygon(100% 100%, 25% 100%, 100% 25%); }
+	.mini-event:hover, .mini-event:focus-visible { filter: brightness(1.25); box-shadow: inset 0 0 0 2px var(--text); }
+	.mini-day.busy { display: flex; flex-direction: column; gap: 1px; }
+	.busy .mini-create { text-align: right; padding-right: 5%; }
+	.busy .mini-event { position: relative; flex: 1; width: 54%; clip-path: none; }
 	/* ── Drawer inner cards ── */
 	.detail-card, .form-panel { background: var(--surface-strong); border: 1px solid var(--line); border-radius: 8px; padding: 1rem; }
 	.payment-ticks { display: flex; flex-direction: row; align-items: center; flex-wrap: wrap; gap: 0.9rem; }
@@ -1672,7 +1646,6 @@
 	.confirm-payment-btn:disabled { opacity: 0.6; cursor: not-allowed; }
 	@media (max-width: 760px) {
 		.month-grid, .weekday-row, .form-grid, .form-grid.compact { grid-template-columns: 1fr; }
-		.year-grid { grid-template-columns: repeat(2, minmax(0,1fr)); }
 		.drawer { width: 100vw; }
 		.legend-type-input { width: 100px; }
 		.appt-search { display: none; }
