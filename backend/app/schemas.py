@@ -483,6 +483,8 @@ class EventOut(BaseModel):
 # ─── Venue Layout ─────────────────────────────────────────────────────────────
 
 class VenueTableIn(BaseModel):
+    rotation: float = 0
+    id: str | None = None
     table_no: int
     shape: str = "square"
     x: float = 0
@@ -494,6 +496,7 @@ class VenueTableIn(BaseModel):
 
 
 class VenueTableOut(BaseModel):
+    rotation: float = 0
     id: str
     table_no: int
     shape: str

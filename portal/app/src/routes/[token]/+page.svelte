@@ -75,7 +75,7 @@
 			info = await res.json();
 			if (info) {
 				const initial: Record<string, string> = {};
-				for (const f of info.form_fields) initial[f.key] = '';
+				for (const f of info.form_fields ?? []) initial[f.key] = '';
 				formData = initial;
 			}
 		} catch {
@@ -167,22 +167,16 @@
 	<!-- ── Header ─────────────────────────── -->
 	<header class="portal-header">
 		<div class="header-inner">
-			<div class="brand-block">
-				<div class="brand-logo-wrap">
-					<img src="/ikon.png" alt="Logo" class="brand-logo" />
-					<div class="logo-glow"></div>
-				</div>
-				<div class="brand-text">
-					<img src="/crown-icon.png" alt="" class="header-crown" />
-					<img src="/logo-yatay.png" alt="Eventra" class="header-wordmark" />
-				</div>
-			</div>
 			{#if info}
 				<div class="salon-chip">
 					<span class="salon-chip-dot"></span>
 					{info.salon_name}
 				</div>
 			{/if}
+			<div class="brand-text">
+				<img src="/crown-icon.png" alt="" class="header-crown" />
+				<img src="/logo-yatay.png" alt="Eventra" class="header-wordmark" />
+			</div>
 		</div>
 	</header>
 
@@ -205,7 +199,7 @@
 		{:else if info}
 
 			<!-- Event hero card -->
-			<div class="event-hero animate-in" style="animation-delay:0.05s">
+			<div class="event-hero animate-in" style="animation-delay:0s">
 				<div class="hero-glow-ring"></div>
 				<div class="event-badge-row">
 					<span class="event-type-badge">{info.event_type_name || 'Özel Davet'}</span>
@@ -235,6 +229,24 @@
 				</div>
 			</div>
 
+			<!-- Seating section -->
+			{#if info.portal_layout_permission && info.reserved_layouts.length > 0}
+				<div class="seating-card animate-in" style="animation-delay:0.05s">
+					<div class="seating-card-icon">🪑</div>
+					<h2>Salon Oturma Düzeni</h2>
+					<p>Misafirleriniz için masa ve koltuk yerleşimini oluşturabilirsiniz.</p>
+					<div class="layout-buttons">
+						{#each info.reserved_layouts as layout}
+							<button onclick={() => goToSeating(layout.id)} class="seating-btn">
+								<span class="seating-btn-icon">🪑</span>
+								{layout.name} — Yerleşimi Düzenle
+								<span class="seating-btn-arrow">→</span>
+							</button>
+						{/each}
+					</div>
+				</div>
+			{/if}
+
 			<!-- Message from business -->
 			{#if info.portal_message}
 				<div class="message-card animate-in" style="animation-delay:0.1s">
@@ -257,7 +269,7 @@
 			{/if}
 
 			<!-- Form -->
-			{#if info.form_fields.length > 0}
+			{#if info.form_fields?.length > 0}
 				<div class="form-card animate-in" style="animation-delay:0.15s">
 					<div class="form-card-header">
 						<img src="/crown-icon.png" alt="" class="form-crown" />
@@ -318,10 +330,6 @@
 							</button>
 						</div>
 					</form>
-				</div>
-			{:else}
-				<div class="no-form-card animate-in" style="animation-delay:0.15s">
-					<p>Bu portal için organizasyon formu henüz hazırlanmamış.</p>
 				</div>
 			{/if}
 
@@ -399,23 +407,6 @@
 				</div>
 			{/if}
 
-		<!-- Seating section -->
-			{#if info.portal_layout_permission && info.reserved_layouts.length > 0}
-				<div class="seating-card animate-in" style="animation-delay:0.25s">
-					<div class="seating-card-icon">🪑</div>
-					<h2>Salon Oturma Düzeni</h2>
-					<p>Misafirleriniz için masa ve koltuk yerleşimini oluşturabilirsiniz.</p>
-					<div class="layout-buttons">
-						{#each info.reserved_layouts as layout}
-							<button onclick={() => goToSeating(layout.id)} class="seating-btn">
-								<span class="seating-btn-icon">🪑</span>
-								{layout.name} — Yerleşimi Düzenle
-								<span class="seating-btn-arrow">→</span>
-							</button>
-						{/each}
-					</div>
-				</div>
-			{/if}
 		{/if}
 	</main>
 
@@ -506,50 +497,9 @@
 		gap: 1rem;
 	}
 
-	.brand-block {
-		display: flex;
-		align-items: center;
-		gap: 0.9rem;
-	}
-
-	.brand-logo-wrap {
-		position: relative;
-		width: 52px;
-		height: 52px;
-		display: grid;
-		place-items: center;
-		border-radius: 10px;
-		background: rgba(197,155,49,0.12);
-		border: 1px solid rgba(197,155,49,0.25);
-	}
-
-	.brand-logo {
-		width: 38px;
-		height: 38px;
-		object-fit: contain;
-		filter: drop-shadow(0 0 12px rgba(197,155,49,0.6));
-		animation: logo-pulse 3s ease-in-out infinite;
-	}
-
-	@keyframes logo-pulse {
-		0%, 100% { filter: drop-shadow(0 0 10px rgba(197,155,49,0.5)); }
-		50%       { filter: drop-shadow(0 0 22px rgba(197,155,49,0.9)); }
-	}
-
-	.logo-glow {
-		position: absolute;
-		inset: -4px;
-		border-radius: 14px;
-		background: radial-gradient(circle, rgba(197,155,49,0.2), transparent 70%);
-		animation: glow-pulse 3s ease-in-out infinite;
-	}
-
-	@keyframes glow-pulse {
-		0%, 100% { opacity: 0.5; }
-		50%       { opacity: 1; }
-	}
-
 	.brand-text {
+		margin-left: auto;
+		margin-top: 8px;
 		position: relative;
 		display: flex;
 		align-items: center;
@@ -1007,18 +957,6 @@
 	.seating-prompt { margin-top: 1.5rem; width: 100%; }
 	.seating-prompt-label { color: rgba(255,255,255,0.6); font-size: 0.88rem; margin: 0 0 0.85rem; }
 
-	/* ── No form ── */
-	.no-form-card {
-		width: 100%;
-		padding: 2rem;
-		background: rgba(255,255,255,0.03);
-		border: 1px solid rgba(255,255,255,0.08);
-		border-radius: 16px;
-		text-align: center;
-		color: rgba(255,255,255,0.4);
-		font-size: 0.9rem;
-	}
-
 	/* ── Payment card ── */
 	.payment-card {
 		width: 100%;
@@ -1243,8 +1181,6 @@
 	@media (max-width: 640px) {
 		.header-inner { padding: 0.9rem 1rem; }
 		.header-wordmark { height: 22px; }
-		.brand-logo-wrap { width: 42px; height: 42px; }
-		.brand-logo { width: 30px; height: 30px; }
 		.portal-main { padding: 1.5rem 0.85rem 3rem; }
 		.event-hero, .form-card-header { padding: 1.75rem 1.25rem 1.5rem; }
 		.form-fields, .submit-wrap { padding-left: 1.25rem; padding-right: 1.25rem; }

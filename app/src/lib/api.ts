@@ -145,6 +145,7 @@ export interface PaymentInstallmentApi {
 }
 
 export interface VenueTableApi {
+	rotation: number;
 	id: string;
 	table_no: number;
 	shape: string;

@@ -354,6 +354,7 @@ class VenueTable(Base):
     id = Column(String, primary_key=True, default=_uuid)
     layout_id = Column(String, ForeignKey("venue_layouts.id"), nullable=False)
     table_no = Column(Integer, nullable=False)
+    rotation = Column(Float, nullable=False, default=0, server_default="0")
     shape = Column(String, default="square")  # square | rectangle | long
     x = Column(Float, default=0)
     y = Column(Float, default=0)

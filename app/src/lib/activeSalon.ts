@@ -1,3 +1,4 @@
+import type { VenueLayoutApi } from './api';
 import { writable } from 'svelte/store';
 
 // '' = "Tüm Salonlar" (filtre yok)
@@ -10,3 +11,5 @@ export function initActiveSalon() {
 		localStorage.setItem('eventra-active-salon', v);
 	});
 }
+
+export const venueLayouts = writable<VenueLayoutApi[]>([]);

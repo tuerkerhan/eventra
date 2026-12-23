@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from ..core.deps import get_current_user
 from ..database import get_db
-from ..models import GuestSeating, SalonUser, VenueLayout, VenueTable
+from ..models import Event, EventLayoutReservation, GuestSeating, SalonUser, VenueLayout, VenueTable
 from ..schemas import GuestSeatIn, GuestSeatOut, VenueLayoutIn, VenueLayoutOut, VenueTableOut
 
 router = APIRouter(prefix="/venue", tags=["venue"])
@@ -40,7 +40,7 @@ def create_layout(body: VenueLayoutIn, user: SalonUser = Depends(get_current_use
     db.flush()
 
     for t in body.tables:
-        db.add(VenueTable(layout_id=layout.id, **t.model_dump()))
+        db.add(VenueTable(layout_id=layout.id, **t.model_dump(exclude={"id"})))
 
     db.commit()
     db.refresh(layout)
@@ -79,12 +79,20 @@ def save_layout(
     layout.stage = body.stage
     layout.walls = body.walls
 
-    # Replace tables
-    for t in layout.tables:
-        db.delete(t)
-    db.flush()
+    # Keep surviving table IDs so their guest assignments follow renumbering.
+    remaining = {table.id: table for table in layout.tables}
     for t in body.tables:
-        db.add(VenueTable(layout_id=layout.id, **t.model_dump()))
+        values = t.model_dump(exclude={"id"})
+        if t.id is None:
+            db.add(VenueTable(layout_id=layout.id, **values))
+            continue
+        table = remaining.pop(t.id, None)
+        if table is None:
+            raise HTTPException(status_code=409, detail="Masa listesi değişti. Sayfayı yenileyin.")
+        for key, value in values.items():
+            setattr(table, key, value)
+    for table in remaining.values():
+        db.delete(table)
 
     db.commit()
     db.refresh(layout)
@@ -96,6 +104,14 @@ def delete_layout(layout_id: str, user: SalonUser = Depends(get_current_user), d
     layout = db.query(VenueLayout).filter(VenueLayout.id == layout_id, VenueLayout.salon_id == user.salon_id).first()
     if not layout:
         raise HTTPException(status_code=404, detail="Layout bulunamadı")
+    # Keep events and any reservations for other layouts intact.
+    db.query(Event).filter(
+        Event.salon_id == user.salon_id, Event.layout_id == layout.id
+    ).update({Event.layout_id: None}, synchronize_session=False)
+    db.query(EventLayoutReservation).filter(
+        EventLayoutReservation.layout_id == layout.id,
+        EventLayoutReservation.event_id.in_(db.query(Event.id).filter(Event.salon_id == user.salon_id)),
+    ).delete(synchronize_session=False)
     db.delete(layout)
     db.commit()
 
@@ -103,7 +119,6 @@ def delete_layout(layout_id: str, user: SalonUser = Depends(get_current_user), d
 # ─── Guest seating (per event) ────────────────────────────────────────────────
 
 def _get_own_event(event_id: str, salon_id: str, db: Session):
-    from ..models import Event
     event = db.query(Event).filter(Event.id == event_id, Event.salon_id == salon_id).first()
     if not event:
         raise HTTPException(status_code=404, detail="Etkinlik bulunamadı")

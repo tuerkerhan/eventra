@@ -1,16 +1,19 @@
 <script lang="ts">
+	import { activeSalonId, venueLayouts } from '$lib/activeSalon';
 	import { onMount } from 'svelte';
 	import { api, type VenueLayoutApi } from '$lib/api';
 
 	type Shape = 'round' | 'rectangle';
 	type Tool = 'select' | 'wall';
 	type ResizeEdge = 'right' | 'bottom' | 'br' | 'radius' | null;
-	type DragTarget = 'table' | 'stage' | 'resize-table' | 'resize-stage' | null;
+	type DragTarget = 'table' | 'stage' | 'rotate' | 'resize-table' | 'resize-stage' | null;
 
 	interface Table {
+		storedId?: string;
 		id: string;
 		no: number;
 		shape: Shape;
+		rotation: number;
 		x: number;
 		y: number;
 		width: number;
@@ -26,7 +29,7 @@
 	const SEAT_GAP = 22;
 
 	// API state
-	let allLayouts = $state<VenueLayoutApi[]>([]);
+	let deleting = $state(false);
 	let currentLayoutId = $state<string | null>(null);
 	let loadError = $state('');
 	let saving = $state(false);
@@ -35,6 +38,7 @@
 	// Reactive state
 	let tables = $state<Table[]>([]);
 	let walls = $state<Wall[]>([]);
+	let selectedWall = $state<number | null>(null);
 	let stage = $state<Stage>({ x: 270, y: 20, width: 360, height: 90 });
 	let selectedId = $state<string | null>(null);
 	let showSeatsFor = $state<string | null>(null);
@@ -59,42 +63,108 @@
 	let resizeOrigH = 0;
 
 	const getSVGPoint = (e: PointerEvent) => {
-		const rect = svgEl.getBoundingClientRect();
-		const scaleX = CW / rect.width;
-		const scaleY = CH / rect.height;
-		return { x: (e.clientX - rect.left) * scaleX, y: (e.clientY - rect.top) * scaleY };
+		return new DOMPoint(e.clientX, e.clientY).matrixTransform(svgEl.getScreenCTM()!.inverse());
 	};
 
 	const addTable = (shape: Shape) => {
+		activeTool = 'select';
+		drawingWall = null;
+		stageSelected = false;
 		const no = tables.length + 1;
 		const w = shape === 'round' ? 90 : 140;
 		const h = shape === 'round' ? 90 : 80;
 		const cap = shape === 'round' ? 8 : 10;
 		tables = [...tables, {
 			id: String(Math.random()).slice(2),
-			no, shape,
-			x: 60 + ((no - 1) % 4) * 175,
-			y: 160 + Math.floor((no - 1) / 4) * 145,
+			no, shape, rotation: 0,
+			x: 60,
+			y: 160,
 			width: w, height: h, capacity: cap
 		}];
+		selectedWall = null;
 		selectedId = tables[tables.length - 1].id;
 		showSeatsFor = null;
 	};
 
-	const removeSelected = () => {
-		if (!selectedId) return;
-		tables = tables.filter((t) => t.id !== selectedId).map((t, i) => ({ ...t, no: i + 1 }));
+	const selectWall = (index: number) => {
+		activeTool = 'select';
+		drawingWall = null;
 		selectedId = null;
 		showSeatsFor = null;
+		stageSelected = false;
+		selectedWall = index;
 	};
+
+	const removeSelectedWall = () => {
+		if (selectedWall === null) return;
+		walls = walls.filter((_, i) => i !== selectedWall);
+		selectedWall = null;
+		saved = false;
+	};
+
+	const removeTable = (id: string) => {
+		tables = tables.filter(t => t.id !== id).map((t, i) => ({ ...t, no: i + 1 }));
+		if (selectedId === id) selectedId = null;
+		if (showSeatsFor === id) showSeatsFor = null;
+		saved = false;
+	};
+
+	function extents(t: Table) {
+		const angle = t.rotation * Math.PI / 180;
+		const c = Math.abs(Math.cos(angle)), s = Math.abs(Math.sin(angle));
+		return { w: (t.width * c + t.height * s) / 2, h: (t.width * s + t.height * c) / 2 };
+	}
+
+	function outsideCanvas(t: Table) {
+		const { w, h } = extents(t);
+		const x = t.x + t.width / 2, y = t.y + t.height / 2;
+		return x < w - 0.001 || y < h - 0.001 || x + w > CW + 0.001 || y + h > CH + 0.001;
+	}
+
+	function place(t: Table, cx: number, cy: number) {
+		const { w, h } = extents(t);
+		if (2 * w > CW + 0.001 || 2 * h > CH + 0.001) return;
+		t.x = Math.max(w, Math.min(CW - w, cx)) - t.width / 2;
+		t.y = Math.max(h, Math.min(CH - h, cy)) - t.height / 2;
+		return t;
+	}
+
+	let angleOffset = 0;
+	function startRotation(e: PointerEvent, t: Table) {
+		if (activeTool !== 'select') return;
+		e.stopPropagation();
+		const pt = getSVGPoint(e);
+		dragTarget = 'rotate'; dragId = t.id;
+		dragOrigX = t.x + t.width / 2;
+		dragOrigY = t.y + t.height / 2;
+		angleOffset = t.rotation - Math.atan2(pt.y - dragOrigY, pt.x - dragOrigX) * 180 / Math.PI;
+		(e.currentTarget as SVGElement).setPointerCapture(e.pointerId);
+	}
 
 	const selectedTable = () => tables.find((t) => t.id === selectedId) ?? null;
 
+	const seatRadius = (t: Table) => t.shape === 'rectangle'
+		? Math.min(11, Math.max(t.width, t.height) * 0.44 / Math.max(1, Math.ceil(t.capacity / 2)))
+		: 11;
+
 	const seatPositions = (t: Table) => {
-		const cx = t.x + t.width / 2;
-		const cy = t.y + t.height / 2;
-		const rx = t.width / 2 + SEAT_GAP;
-		const ry = t.height / 2 + SEAT_GAP;
+		const cx = t.x + t.width / 2, cy = t.y + t.height / 2;
+		if (t.shape === 'rectangle') {
+			const horizontal = t.width >= t.height;
+			const length = Math.max(t.width, t.height);
+			const offset = Math.min(t.width, t.height) / 2 + 24;
+			const firstRow = Math.ceil(t.capacity / 2);
+			return Array.from({ length: t.capacity }, (_, i) => {
+				const side = i < firstRow ? -1 : 1;
+				const count = side === -1 ? firstRow : t.capacity - firstRow;
+				const index = side === -1 ? i : t.capacity - 1 - i;
+				const along = ((index + 0.5) / count - 0.5) * length;
+				const x = horizontal ? along : side * offset;
+				const y = horizontal ? side * offset : along;
+				return { x: cx + x, y: cy + y, seat: i + 1 };
+			});
+		}
+		const rx = t.width / 2 + SEAT_GAP, ry = t.height / 2 + SEAT_GAP;
 		return Array.from({ length: t.capacity }, (_, i) => {
 			const angle = (i / t.capacity) * 2 * Math.PI - Math.PI / 2;
 			return { x: cx + rx * Math.cos(angle), y: cy + ry * Math.sin(angle), seat: i + 1 };
@@ -111,26 +181,31 @@
 		const pt = getSVGPoint(e);
 		mouseX = pt.x; mouseY = pt.y;
 
-		if (dragTarget === 'table' && dragId) {
-			const dx = pt.x - dragStartX; const dy = pt.y - dragStartY;
-			tables = tables.map((t) => t.id !== dragId ? t : {
-				...t,
-				x: Math.max(0, Math.min(CW - t.width, dragOrigX + dx)),
-				y: Math.max(0, Math.min(CH - t.height, dragOrigY + dy))
-			});
+		if (dragTarget === 'rotate' && dragId) {
+			const t = tables.find(t => t.id === dragId);
+			if (!t || Math.hypot(pt.x - dragOrigX, pt.y - dragOrigY) < 2) return;
+			const degrees = angleOffset + Math.atan2(pt.y - dragOrigY, pt.x - dragOrigX) * 180 / Math.PI;
+			const rotation = (Math.round(degrees * 10) % 3600 + 3600) % 3600 / 10;
+			const next = place({ ...t, rotation }, dragOrigX, dragOrigY);
+			if (next) Object.assign(t, next);
+			saved = false;
+		} else if (dragTarget === 'table' && dragId) {
+			const t = tables.find(t => t.id === dragId);
+			if (t) place(t, dragOrigX + t.width / 2 + pt.x - dragStartX, dragOrigY + t.height / 2 + pt.y - dragStartY);
 		} else if (dragTarget === 'stage') {
 			const dx = pt.x - dragStartX; const dy = pt.y - dragStartY;
 			stage = { ...stage, x: Math.max(0, Math.min(CW - stage.width, dragOrigX + dx)), y: Math.max(0, Math.min(CH - stage.height, dragOrigY + dy)) };
 		} else if (dragTarget === 'resize-table' && dragId && resizeEdge) {
 			const dx = pt.x - dragStartX; const dy = pt.y - dragStartY;
-			tables = tables.map((t) => {
-				if (t.id !== dragId) return t;
-				if (resizeEdge === 'right') return { ...t, width: Math.max(60, resizeOrigW + dx) };
-				if (resizeEdge === 'bottom') return { ...t, height: Math.max(40, resizeOrigH + dy) };
-				if (resizeEdge === 'br') return { ...t, width: Math.max(60, resizeOrigW + dx), height: Math.max(40, resizeOrigH + dy) };
-				if (resizeEdge === 'radius') { const d = Math.max(60, resizeOrigW + dx * 2); return { ...t, width: d, height: d }; }
-				return t;
-			});
+			const t = tables.find(t => t.id === dragId);
+			if (!t) return;
+			const angle = t.rotation * Math.PI / 180;
+			const c = Math.cos(angle), s = Math.sin(angle);
+			const width = resizeEdge === 'bottom' ? resizeOrigW : Math.max(60, resizeOrigW + (dx * c + dy * s) * (resizeEdge === 'radius' ? 2 : 1));
+			const height = resizeEdge === 'radius' ? width : resizeEdge === 'right' ? resizeOrigH : Math.max(40, resizeOrigH + dy * c - dx * s);
+			const dw = (width - resizeOrigW) / 2, dh = (height - resizeOrigH) / 2;
+			const next = place({ ...t, width, height }, dragOrigX + dw * c - dh * s, dragOrigY + dw * s + dh * c);
+			if (next) Object.assign(t, next);
 		} else if (dragTarget === 'resize-stage' && resizeEdge) {
 			const dx = pt.x - dragStartX; const dy = pt.y - dragStartY;
 			if (resizeEdge === 'right') stage = { ...stage, width: Math.max(80, resizeOrigW + dx) };
@@ -154,7 +229,7 @@
 	const onSvgClick = (e: MouseEvent) => {
 		const tag = (e.target as SVGElement).tagName;
 		if (activeTool === 'select' && (tag === 'svg' || tag === 'rect')) {
-			selectedId = null; showSeatsFor = null; stageSelected = false;
+			selectedId = null; showSeatsFor = null; stageSelected = false; selectedWall = null;
 		}
 	};
 
@@ -167,6 +242,7 @@
 		dragTarget = 'table'; dragId = id;
 		dragStartX = pt.x; dragStartY = pt.y;
 		dragOrigX = t.x; dragOrigY = t.y;
+		selectedWall = null;
 		selectedId = id;
 		(e.currentTarget as SVGElement).setPointerCapture(e.pointerId);
 	};
@@ -174,6 +250,7 @@
 	const clickTable = (e: Event, id: string) => {
 		if (activeTool !== 'select') return;
 		e.stopPropagation();
+		selectedWall = null;
 		selectedId = id;
 		showSeatsFor = showSeatsFor === id ? null : id;
 		stageSelected = false;
@@ -187,6 +264,7 @@
 		const pt = getSVGPoint(e);
 		dragTarget = 'resize-table'; dragId = id; resizeEdge = edge;
 		dragStartX = pt.x; dragStartY = pt.y;
+		dragOrigX = t.x + t.width / 2; dragOrigY = t.y + t.height / 2;
 		resizeOrigW = t.width; resizeOrigH = t.height;
 		(e.currentTarget as SVGElement).setPointerCapture(e.pointerId);
 	};
@@ -198,7 +276,7 @@
 		dragTarget = 'stage';
 		dragStartX = pt.x; dragStartY = pt.y;
 		dragOrigX = stage.x; dragOrigY = stage.y;
-		stageSelected = true; selectedId = null;
+		stageSelected = true; selectedId = null; selectedWall = null;
 		(e.currentTarget as SVGElement).setPointerCapture(e.pointerId);
 	};
 
@@ -215,7 +293,7 @@
 	onMount(async () => {
 		try {
 			const lyts = await api.get<VenueLayoutApi[]>('/venue/layouts');
-			allLayouts = lyts;
+			$venueLayouts = lyts;
 			if (lyts.length > 0) loadLayout(lyts[0]);
 		} catch (e) {
 			loadError = e instanceof Error ? e.message : 'Yükleme hatası';
@@ -228,12 +306,12 @@
 		stage = { x: layout.stage.x, y: layout.stage.y, width: layout.stage.width, height: layout.stage.height };
 		walls = (layout.walls as unknown as Wall[]) ?? [];
 		tables = layout.tables.map((t, i) => ({
-			id: t.id,
-			no: t.table_no,
+			id: t.id, storedId: t.id,
+			no: t.table_no, rotation: t.rotation ?? 0,
 			shape: (t.shape === 'rectangle' || t.shape === 'long' ? 'rectangle' : 'round') as Shape,
 			x: t.x, y: t.y, width: t.width, height: t.height, capacity: t.capacity
 		}));
-		selectedId = null; showSeatsFor = null; stageSelected = false;
+		selectedId = null; showSeatsFor = null; stageSelected = false; selectedWall = null;
 	}
 
 	async function createLayout() {
@@ -243,24 +321,48 @@
 			stage: { x: 270, y: 20, width: 360, height: 90 },
 			walls: [], tables: []
 		});
-		allLayouts = [...allLayouts, layout];
+		$venueLayouts = [...$venueLayouts, layout];
 		loadLayout(layout);
 		newLayoutName = '';
 	}
 
 	async function deleteCurrentLayout() {
-		if (!currentLayoutId || !confirm('Bu salon düzenini sil?')) return;
-		await api.del(`/venue/layouts/${currentLayoutId}`);
-		allLayouts = allLayouts.filter(l => l.id !== currentLayoutId);
-		if (allLayouts.length > 0) loadLayout(allLayouts[0]);
-		else { currentLayoutId = null; tables = []; walls = []; layoutName = 'Ana Salon'; }
+		const id = currentLayoutId;
+		if (!id || deleting || saving) return;
+		const name = $venueLayouts.find(l => l.id === id)?.name ?? layoutName;
+		if (!confirm('“' + name + '” salonu, masaları ve oturma kayıtları silinecek. Etkinlikler korunacak, bu salona ait rezervasyonlar kaldırılacak. Devam edilsin mi?')) return;
+		deleting = true;
+		try {
+			await api.del(`/venue/layouts/${id}`);
+			$venueLayouts = $venueLayouts.filter(l => l.id !== id);
+			if ($activeSalonId === id) $activeSalonId = '';
+			if (currentLayoutId !== id) return;
+			saved = false;
+			if ($venueLayouts.length) loadLayout($venueLayouts[0]);
+			else {
+				currentLayoutId = null;
+				tables = []; walls = []; layoutName = 'Ana Salon';
+				stage = { x: 270, y: 20, width: 360, height: 90 };
+				selectedId = null; showSeatsFor = null; stageSelected = false; selectedWall = null;
+			}
+		} catch (e) {
+			alert(e instanceof Error ? e.message : 'Salon silinemedi');
+		} finally {
+			deleting = false;
+		}
 	}
 
 	const saveLayout = async () => {
 		saving = true;
 		try {
+			const localIds = new Map(tables.map(t => [t.no, t.id] as const));
+			const syncIds = (layout: VenueLayoutApi) => {
+				const ids = new Map(layout.tables.map(t => [localIds.get(t.table_no), t.id] as const));
+				for (const t of tables) if (ids.has(t.id)) t.storedId = ids.get(t.id);
+			};
 			const tableData = tables.map(t => ({
-				table_no: t.no,
+				id: t.storedId,
+				table_no: t.no, rotation: t.rotation,
 				shape: t.shape === 'round' ? 'square' : 'rectangle',
 				x: t.x, y: t.y, width: t.width, height: t.height,
 				capacity: t.capacity, label: ''
@@ -271,14 +373,16 @@
 					stage: { x: stage.x, y: stage.y, width: stage.width, height: stage.height },
 					walls, tables: tableData
 				});
-				allLayouts = allLayouts.map(l => l.id === updated.id ? updated : l);
+				syncIds(updated);
+				$venueLayouts = $venueLayouts.map(l => l.id === updated.id ? updated : l);
 			} else {
 				const layout = await api.post<VenueLayoutApi>('/venue/layouts', {
 					name: layoutName, canvas_width: CW, canvas_height: CH,
 					stage: { x: stage.x, y: stage.y, width: stage.width, height: stage.height },
 					walls, tables: tableData
 				});
-				allLayouts = [...allLayouts, layout];
+				$venueLayouts = [...$venueLayouts, layout];
+				syncIds(layout);
 				currentLayoutId = layout.id;
 			}
 			saved = true; setTimeout(() => (saved = false), 2000);
@@ -308,14 +412,14 @@
 	<div class="page-heading">
 		<div class="head-actions">
 			<input class="layout-name" bind:value={layoutName} placeholder="Salon adı" />
-			<button class="save-btn" class:saved={saved} disabled={saving} type="button" onclick={saveLayout}>
+			<button class="save-btn" class:saved={saved} disabled={saving || deleting} type="button" onclick={saveLayout}>
 				{saving ? 'Kaydediliyor…' : saved ? '✓ Kaydedildi' : 'Kaydet'}
 			</button>
 		</div>
 	</div>
 
 	<div class="layout-bar">
-		{#each allLayouts as layout}
+		{#each $venueLayouts as layout}
 			<button
 				class="layout-tab"
 				class:active={currentLayoutId === layout.id}
@@ -327,7 +431,7 @@
 			<button onclick={createLayout}>+ Salon Ekle</button>
 		</div>
 		{#if currentLayoutId}
-			<button class="del-layout" onclick={deleteCurrentLayout}>Sil</button>
+			<button class="del-layout" disabled={saving || deleting} onclick={deleteCurrentLayout}>Sil</button>
 		{/if}
 	</div>
 
@@ -336,8 +440,15 @@
 			<div class="tool-section">
 				<p class="tool-label">Araç</p>
 				<button class="tool-btn" class:active={activeTool === 'select'} type="button" onclick={() => (activeTool = 'select')}>↖ Seç / Taşı</button>
-				<button class="tool-btn" class:active={activeTool === 'wall'} type="button" onclick={() => (activeTool = 'wall')}>━ Duvar Çiz</button>
+				<button class="tool-btn" class:active={activeTool === 'wall'} type="button" onclick={() => { selectedWall = null; activeTool = 'wall'; }}>━ Duvar Çiz</button>
 			</div>
+
+			{#if selectedWall !== null}
+				<div class="tool-section props-panel">
+					<p class="tool-label">Duvar {selectedWall + 1}</p>
+					<button type="button" class="remove-btn" onclick={removeSelectedWall}>Çizgiyi Kaldır</button>
+				</div>
+			{/if}
 
 			<div class="tool-section">
 				<p class="tool-label">Masa Ekle</p>
@@ -348,6 +459,32 @@
 					</button>
 				{/each}
 			</div>
+
+			{#if tables.length}
+				<div class="tool-section">
+					<p class="tool-label">Masalar ({tables.length})</p>
+					<div class="table-list">
+						{#each tables as t (t.id)}
+							<div class="wall-item table-row" class:chosen={selectedId === t.id}>
+								<button type="button" class="table-name" aria-pressed={selectedId === t.id}
+									onclick={() => {
+										activeTool = 'select';
+										drawingWall = null;
+										selectedWall = null;
+										selectedId = t.id;
+										stageSelected = false;
+										showSeatsFor = null;
+									}}>
+									Masa {t.no}
+									{#if outsideCanvas(t)}<small>Alan dışında</small>{/if}
+								</button>
+								<button class="icon-btn" type="button" aria-label="Masa {t.no} sil" title="Masa {t.no} sil"
+									onclick={() => removeTable(t.id)}>✕</button>
+							</div>
+						{/each}
+					</div>
+				</div>
+			{/if}
 
 			{#if selectedTable()}
 				{@const st = selectedTable()!}
@@ -365,6 +502,7 @@
 								oninput={(e) => { const t = tables.find(t => t.id === st.id); if (t) { const v = Number(e.currentTarget.value); t.width = v; t.height = v; } }} />
 						</label>
 					{:else}
+						<p class="props-hint">Açı {st.rotation}° · Döndürmek için masadaki ↻ simgesini sürükleyin.</p>
 						<label>
 							<span>Genişlik</span>
 							<input type="number" min="60" max="400" value={st.width}
@@ -377,7 +515,7 @@
 						</label>
 					{/if}
 					<p class="props-hint">Tutamaç sürükleyerek de boyutlandırabilirsin</p>
-					<button class="remove-btn" type="button" onclick={removeSelected}>Masayı Kaldır</button>
+					<button class="remove-btn" type="button" onclick={() => removeTable(st.id)}>Masayı Kaldır</button>
 					<button class="seat-btn" type="button" onclick={() => (showSeatsFor = showSeatsFor === selectedId ? null : selectedId)}>
 						{showSeatsFor === selectedId ? 'Koltukları Gizle' : 'Koltukları Göster'}
 					</button>
@@ -404,11 +542,9 @@
 			{#if walls.length > 0}
 				<div class="tool-section">
 					<p class="tool-label">Duvarlar</p>
-					{#each walls as w, i}
-						<div class="wall-item">
-							<span>Duvar {i + 1}</span>
-							<button class="icon-btn" type="button" onclick={() => (walls = walls.filter(x => x.id !== w.id))}>✕</button>
-						</div>
+					{#each walls as _, i}
+						<button type="button" class="tool-btn" class:active={selectedWall === i}
+							aria-pressed={selectedWall === i} onclick={() => selectWall(i)}>Duvar {i + 1}</button>
 					{/each}
 				</div>
 			{/if}
@@ -434,6 +570,7 @@
 				onpointerdown={onSvgPointerDown}
 				onpointermove={onSvgPointerMove}
 				onpointerup={onSvgPointerUp}
+				onpointercancel={() => { dragTarget = null; dragId = null; resizeEdge = null; drawingWall = null; }}
 				onclick={onSvgClick}
 				onkeydown={(e) => {
 					if (e.key === 'Enter' || e.key === ' ') e.preventDefault();
@@ -452,8 +589,24 @@
 					<line x1="0" y1={gy} x2={CW} y2={gy} stroke="rgba(255,255,255,0.04)" stroke-width="1" />
 				{/each}
 
-				{#each walls as w}
-					<line x1={w.x1} y1={w.y1} x2={w.x2} y2={w.y2} stroke="#6b7280" stroke-width="6" stroke-linecap="round" />
+				{#each walls as w, i}
+					<g class="wall-segment" class:chosen={selectedWall === i}>
+						<line x1={w.x1} y1={w.y1} x2={w.x2} y2={w.y2} stroke="#6b7280" stroke-width="6" stroke-linecap="round" />
+						{#if activeTool === 'select'}
+							<line class="wall-hit" x1={w.x1} y1={w.y1} x2={w.x2} y2={w.y2}
+								stroke="transparent" stroke-width="16" stroke-linecap="round"
+								role="button" tabindex="0" aria-label="Duvar {i + 1} seç" aria-pressed={selectedWall === i}
+								onclick={() => selectWall(i)}
+								onkeydown={(e) => {
+									if (e.key === 'Enter' || e.key === ' ') {
+										e.preventDefault();
+										if (!e.repeat) selectWall(i);
+									}
+								}}>
+								<title>Duvar {i + 1} · Seçmek için tıkla</title>
+							</line>
+						{/if}
+					</g>
 				{/each}
 
 				{#if drawingWall}
@@ -486,70 +639,83 @@
 					onpointerdown={(e) => startStageResize(e, 'br')} />
 
 				{#each tables as t (t.id)}
-					<g
-						onpointerdown={(e) => startTableDrag(e, t.id)}
-						onclick={(e) => clickTable(e, t.id)}
-						onkeydown={(e) => {
-							if (e.key === 'Enter' || e.key === ' ') {
-								e.preventDefault();
-								clickTable(e, t.id);
-							}
-						}}
-						role="presentation"
-						style="cursor:{activeTool === 'select' ? 'grab' : 'default'}"
-					>
-						{#if t.shape === 'round'}
-							<circle
-								cx={t.x + t.width / 2} cy={t.y + t.height / 2} r={t.width / 2 - 1}
-								fill={selectedId === t.id ? '#92400e' : '#1e40af'}
-								stroke={selectedId === t.id ? '#c59b31' : 'rgba(59,130,246,0.5)'}
-								stroke-width={selectedId === t.id ? 2.5 : 1.5}
-							/>
-						{:else}
-							<rect
-								x={t.x} y={t.y} width={t.width} height={t.height} rx="6"
-								fill={selectedId === t.id ? '#92400e' : '#1e40af'}
-								stroke={selectedId === t.id ? '#c59b31' : 'rgba(59,130,246,0.5)'}
-								stroke-width={selectedId === t.id ? 2.5 : 1.5}
-							/>
+					{@const upright = `rotate(${-t.rotation} ${t.x + t.width / 2} ${t.y + t.height / 2})`}
+					<g transform="rotate({t.rotation} {t.x + t.width / 2} {t.y + t.height / 2})">
+						<g
+							onpointerdown={(e) => startTableDrag(e, t.id)}
+							onclick={(e) => clickTable(e, t.id)}
+							onkeydown={(e) => {
+								if (e.key === 'Enter' || e.key === ' ') {
+									e.preventDefault();
+									clickTable(e, t.id);
+								}
+							}}
+							role="presentation"
+							style="cursor:{activeTool === 'select' ? 'grab' : 'default'}"
+						>
+							{#if t.shape === 'round'}
+								<circle
+									cx={t.x + t.width / 2} cy={t.y + t.height / 2} r={t.width / 2 - 1}
+									fill={selectedId === t.id ? '#92400e' : '#1e40af'}
+									stroke={selectedId === t.id ? '#c59b31' : 'rgba(59,130,246,0.5)'}
+									stroke-width={selectedId === t.id ? 2.5 : 1.5}
+								/>
+							{:else}
+								<rect
+									x={t.x} y={t.y} width={t.width} height={t.height} rx="6"
+									fill={selectedId === t.id ? '#92400e' : '#1e40af'}
+									stroke={selectedId === t.id ? '#c59b31' : 'rgba(59,130,246,0.5)'}
+									stroke-width={selectedId === t.id ? 2.5 : 1.5}
+								/>
+							{/if}
+							<text transform={upright} x={t.x + t.width / 2} y={t.y + t.height / 2 - 7}
+								text-anchor="middle" fill="#fff" font-size="11" font-weight="900" pointer-events="none">
+								{t.no}
+							</text>
+							<text transform={upright} x={t.x + t.width / 2} y={t.y + t.height / 2 + 9}
+								text-anchor="middle" fill="rgba(255,255,255,0.55)" font-size="9" pointer-events="none">
+								{t.capacity} kişi
+							</text>
+						</g>
+
+						{#if showSeatsFor === t.id}
+							{#each seatPositions(t) as sp}
+								<circle cx={sp.x} cy={sp.y} r={seatRadius(t)} fill="#16a34a" opacity="0.85" pointer-events="none" />
+								<text transform="rotate({-t.rotation} {sp.x} {sp.y})" x={sp.x} y={sp.y + seatRadius(t) * 0.29} text-anchor="middle" fill="#fff" font-size={seatRadius(t) * 0.8} font-weight="900" pointer-events="none">{sp.seat}</text>
+							{/each}
 						{/if}
-						<text x={t.x + t.width / 2} y={t.y + t.height / 2 - 7}
-							text-anchor="middle" fill="#fff" font-size="11" font-weight="900" pointer-events="none">
-							{t.no}
-						</text>
-						<text x={t.x + t.width / 2} y={t.y + t.height / 2 + 9}
-							text-anchor="middle" fill="rgba(255,255,255,0.55)" font-size="9" pointer-events="none">
-							{t.capacity} kişi
-						</text>
+
+						<!-- Table resize handles (only when selected) -->
+						{#if selectedId === t.id}
+							{#if t.shape === 'rectangle'}
+								<rect class="rh rh-ew" x={t.x + t.width - RH/2} y={t.y + t.height/2 - RH/2} width={RH} height={RH}
+									role="presentation"
+									onpointerdown={(e) => startResize(e, t.id, 'right')} />
+								<rect class="rh rh-ns" x={t.x + t.width/2 - RH/2} y={t.y + t.height - RH/2} width={RH} height={RH}
+									role="presentation"
+									onpointerdown={(e) => startResize(e, t.id, 'bottom')} />
+								<rect class="rh rh-nwse" x={t.x + t.width - RH/2} y={t.y + t.height - RH/2} width={RH} height={RH}
+									role="presentation"
+									onpointerdown={(e) => startResize(e, t.id, 'br')} />
+							{:else}
+								<!-- Round: radius handle on east -->
+								<rect class="rh rh-ew" x={t.x + t.width - RH/2} y={t.y + t.height/2 - RH/2} width={RH} height={RH}
+									role="presentation"
+									onpointerdown={(e) => startResize(e, t.id, 'radius')} />
+							{/if}
+						{/if}
 					</g>
-
-					{#if showSeatsFor === t.id}
-						{#each seatPositions(t) as sp}
-							<circle cx={sp.x} cy={sp.y} r="11" fill="#16a34a" opacity="0.85" pointer-events="none" />
-							<text x={sp.x} y={sp.y + 4} text-anchor="middle" fill="#fff" font-size="8" font-weight="900" pointer-events="none">{sp.seat}</text>
-						{/each}
-					{/if}
-
-					<!-- Table resize handles (only when selected) -->
-					{#if selectedId === t.id}
-						{#if t.shape === 'rectangle'}
-							<rect class="rh rh-ew" x={t.x + t.width - RH/2} y={t.y + t.height/2 - RH/2} width={RH} height={RH}
-								role="presentation"
-								onpointerdown={(e) => startResize(e, t.id, 'right')} />
-							<rect class="rh rh-ns" x={t.x + t.width/2 - RH/2} y={t.y + t.height - RH/2} width={RH} height={RH}
-								role="presentation"
-								onpointerdown={(e) => startResize(e, t.id, 'bottom')} />
-							<rect class="rh rh-nwse" x={t.x + t.width - RH/2} y={t.y + t.height - RH/2} width={RH} height={RH}
-								role="presentation"
-								onpointerdown={(e) => startResize(e, t.id, 'br')} />
-						{:else}
-							<!-- Round: radius handle on east -->
-							<rect class="rh rh-ew" x={t.x + t.width - RH/2} y={t.y + t.height/2 - RH/2} width={RH} height={RH}
-								role="presentation"
-								onpointerdown={(e) => startResize(e, t.id, 'radius')} />
-						{/if}
-					{/if}
 				{/each}
+
+				{#if selectedTable()?.shape === 'rectangle' && activeTool === 'select'}
+					{@const t = selectedTable()!}
+					<g transform="rotate({t.rotation} {t.x + t.width / 2} {t.y + t.height / 2}) translate({t.x + t.width - 13} {t.y + 13})"
+						class="rotation-handle" role="presentation" onpointerdown={(e) => startRotation(e, t)}>
+						<title>Döndürmek için sürükleyin</title>
+						<circle r="12" fill="#0f766e" stroke="#99f6e4" stroke-width="1.5" />
+						<path d="M 5 -2 A 6 6 0 1 0 5 3 M 5 -7 V -2 H 0" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none" />
+					</g>
+				{/if}
 
 				{#if tables.length === 0}
 					<text x={CW / 2} y={CH / 2 - 14} text-anchor="middle"
@@ -564,7 +730,7 @@
 			</svg>
 			<p class="canvas-hint">
 				{#if activeTool === 'wall'}Başlangıç noktasına bas, bitiş noktasında bırak
-				{:else}Masa tıkla → koltuklar · Sürükle → taşı · Altın tutamaçlar → boyutlandır{/if}
+				{:else}Masaya tıkla → koltuklar · Duvara tıkla → seç · Sürükle → taşı · Altın tutamaçlar → boyutlandır{/if}
 			</p>
 		</div>
 	</div>
@@ -613,6 +779,12 @@
 	.remove-btn { margin-top: 0.35rem; border: 1px solid color-mix(in srgb, #ef4444 35%, transparent); border-radius: 7px; padding: 0.5rem; background: color-mix(in srgb, #ef4444 10%, transparent); color: #ef4444; font: inherit; font-weight: 900; font-size: 0.82rem; cursor: pointer; }
 	.seat-btn { border: 1px solid color-mix(in srgb, #16a34a 35%, transparent); border-radius: 7px; padding: 0.5rem; background: color-mix(in srgb, #16a34a 10%, transparent); color: #16a34a; font: inherit; font-weight: 900; font-size: 0.82rem; cursor: pointer; }
 
+	.table-list { max-height: 13rem; overflow-y: auto; }
+	.table-row { border-radius: 5px; }
+	.table-row.chosen, .table-row:hover { background: var(--accent-soft, rgba(197,155,49,0.12)); }
+	.table-name { flex: 1; text-align: left; font: inherit; color: var(--text); background: transparent; border: 0; cursor: pointer; padding: 0.45rem 0.35rem; }
+	.table-name small { display: block; color: var(--text); font-weight: 700; border-left: 3px solid #f59e0b; padding-left: 4px; margin-top: 3px; }
+	.table-row .icon-btn { width: 32px; min-height: 32px; }
 	.wall-item { display: flex; align-items: center; justify-content: space-between; font-size: 0.82rem; color: var(--muted); }
 	.icon-btn { border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 0.8rem; padding: 0.15rem 0.35rem; border-radius: 4px; }
 	.icon-btn:hover { color: #ef4444; }
@@ -628,6 +800,11 @@
 
 	.canvas-wrap { display: flex; flex-direction: column; gap: 0.5rem; }
 	.salon-svg { display: block; border-radius: 8px; border: 1px solid var(--line); box-shadow: 0 18px 38px rgba(0,0,0,0.22); width: 100%; max-width: 100%; height: auto; }
+	.rotation-handle { cursor: grab; }
+	.rotation-handle:active { cursor: grabbing; }
+	.wall-hit { cursor: pointer; }
+	.wall-segment:not(.chosen):has(.wall-hit:hover, .wall-hit:focus-visible) > line:first-child { stroke: #cbd5e1; }
+	.wall-segment.chosen > line:first-child { stroke: #fbbf24; stroke-width: 8; }
 	.salon-svg.tool-wall { cursor: crosshair; }
 	.canvas-hint { font-size: 0.78rem; color: var(--muted); text-align: center; margin: 0; }
 

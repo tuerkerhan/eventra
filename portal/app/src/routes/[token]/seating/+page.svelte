@@ -9,6 +9,7 @@
 		id: string;
 		table_no: number;
 		shape: string;
+		rotation: number;
 		x: number;
 		y: number;
 		width: number;
@@ -37,7 +38,7 @@
 	let seatings = $state<Seating[]>([]);
 	let loading = $state(true);
 	let saving = $state(false);
-	let saved = $state(false);
+	let saveError = $state('');
 	let editingSeat = $state<{ tableId: string; seatNo: number } | null>(null);
 	let guestInput = $state('');
 	let guestInputEl: HTMLInputElement | undefined = $state();
@@ -49,11 +50,58 @@
 		}
 	});
 
-	const SEAT_GAP = 22;
+	let selectedId = $state<string | null>(null);
+	let viewport = $state<HTMLDivElement>();
+	const selected = $derived(layout?.tables.find(t => t.id === selectedId));
+	const rectangular = (t: VenueTable) => t.shape === 'rectangle' || t.shape === 'long';
+
+	// A 32px minimum chord leaves space between adjacent 28px seats.
+	const radii = (t: VenueTable) => {
+		const minRadius = !rectangular(t) && t.capacity > 1 ? 16 / Math.sin(Math.PI / t.capacity) : 0;
+		return {
+			rx: Math.max(t.width / 2 + 24, minRadius),
+			ry: Math.max(t.height / 2 + 24, minRadius)
+		};
+	};
+
+	const angleOf = (t: VenueTable) => rectangular(t) ? (t.rotation ?? 0) : 0;
+
+	const bounds = (t: VenueTable) => {
+		const { rx, ry } = radii(t);
+		const cx = t.x + t.width / 2, cy = t.y + t.height / 2;
+		const a = angleOf(t) * Math.PI / 180;
+		const w = rx * Math.abs(Math.cos(a)) + ry * Math.abs(Math.sin(a));
+		const h = rx * Math.abs(Math.sin(a)) + ry * Math.abs(Math.cos(a));
+		return { left: cx - w - 26, right: cx + w + 26, top: cy - h - 26, bottom: cy + h + 26 };
+	};
+
+	const planBounds = (plan: VenueLayout) => {
+		let left = -52, top = -52, right = plan.canvas_width + 52, bottom = plan.canvas_height + 52;
+		for (const t of plan.tables) {
+			const b = bounds(t);
+			left = Math.min(left, b.left);
+			top = Math.min(top, b.top);
+			right = Math.max(right, b.right);
+			bottom = Math.max(bottom, b.bottom);
+		}
+		return { left, top, width: right - left, height: bottom - top };
+	};
+	const box = $derived(layout ? planBounds(layout) : null);
+
+	function toggleTable(t: VenueTable) {
+		selectedId = selectedId === t.id ? null : t.id;
+		if (!selectedId || !viewport || !box) return;
+		const b = bounds(t);
+		const left = b.left - box.left, right = b.right - box.left;
+		if (left < viewport.scrollLeft || right > viewport.scrollLeft + viewport.clientWidth) {
+			viewport.scrollLeft = (left + right - viewport.clientWidth) / 2;
+		}
+	}
 
 	const loadData = async () => {
 		if (!token) return;
 		loading = true;
+		selectedId = null;
 		try {
 			if (layoutId) {
 				// New per-layout endpoints
@@ -79,11 +127,29 @@
 
 	$effect(() => { if (token) loadData(); });
 
+	const seatRadius = (t: VenueTable) => rectangular(t)
+		? Math.min(14, Math.max(t.width, t.height) * 0.44 / Math.max(1, Math.ceil(t.capacity / 2)))
+		: 14;
+
 	const seatPositions = (t: VenueTable) => {
-		const cx = t.x + t.width / 2;
-		const cy = t.y + t.height / 2;
-		const rx = t.width / 2 + SEAT_GAP;
-		const ry = t.height / 2 + SEAT_GAP;
+		const cx = t.x + t.width / 2, cy = t.y + t.height / 2;
+		if (rectangular(t)) {
+			const horizontal = t.width >= t.height;
+			const length = Math.max(t.width, t.height);
+			const offset = Math.min(t.width, t.height) / 2 + 24;
+			const firstRow = Math.ceil(t.capacity / 2);
+			const a = angleOf(t) * Math.PI / 180;
+			return Array.from({ length: t.capacity }, (_, i) => {
+				const side = i < firstRow ? -1 : 1;
+				const count = side === -1 ? firstRow : t.capacity - firstRow;
+				const index = side === -1 ? i : t.capacity - 1 - i;
+				const along = ((index + 0.5) / count - 0.5) * length;
+				const x = horizontal ? along : side * offset;
+				const y = horizontal ? side * offset : along;
+				return { x: cx + x * Math.cos(a) - y * Math.sin(a), y: cy + x * Math.sin(a) + y * Math.cos(a), seat: i + 1 };
+			});
+		}
+		const { rx, ry } = radii(t);
 		return Array.from({ length: t.capacity }, (_, i) => {
 			const angle = (i / t.capacity) * 2 * Math.PI - Math.PI / 2;
 			return { x: cx + rx * Math.cos(angle), y: cy + ry * Math.sin(angle), seat: i + 1 };
@@ -94,39 +160,38 @@
 		seatings.find((s) => s.table_id === tableId && s.seat_no === seatNo)?.guest_name ?? '';
 
 	const openEdit = (tableId: string, seatNo: number) => {
+		saveError = '';
 		editingSeat = { tableId, seatNo };
 		guestInput = getGuest(tableId, seatNo);
 	};
 
-	const saveGuest = () => {
-		if (!editingSeat) return;
+	const saveGuest = async () => {
+		if (!editingSeat || saving) return;
 		const { tableId, seatNo } = editingSeat;
-		const existing = seatings.findIndex((s) => s.table_id === tableId && s.seat_no === seatNo);
-		if (existing >= 0) {
-			if (guestInput.trim()) {
-				seatings[existing].guest_name = guestInput.trim();
-			} else {
-				seatings = seatings.filter((_, i) => i !== existing);
-			}
-		} else if (guestInput.trim()) {
-			seatings = [...seatings, { table_id: tableId, seat_no: seatNo, guest_name: guestInput.trim() }];
-		}
-		editingSeat = null;
-		guestInput = '';
-	};
-
-	const saveToServer = async () => {
-		saving = true;
 		const url = layoutId
 			? `${API}/portal/${token}/layouts/${layoutId}/seatings`
 			: `${API}/portal/${token}/seatings`;
-		const r = await fetch(url, {
-			method: 'PUT',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ seatings })
-		});
-		saving = false;
-		if (r.ok) { saved = true; setTimeout(() => (saved = false), 2500); }
+		saving = true;
+		saveError = '';
+		try {
+			const response = await fetch(url, {
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ table_id: tableId, seat_no: seatNo, guest_name: guestInput.trim() })
+			});
+			if (!response.ok) {
+				const data = await response.json().catch(() => null);
+				saveError = typeof data?.detail === 'string' ? data.detail : 'Kaydedilemedi. Tekrar deneyin.';
+				return;
+			}
+			seatings = await response.json();
+			editingSeat = null;
+			guestInput = '';
+		} catch {
+			saveError = 'Kaydedilemedi. Bağlantınızı kontrol edip tekrar deneyin.';
+		} finally {
+			saving = false;
+		}
 	};
 
 	const printLayout = () => {
@@ -157,31 +222,29 @@
 		</a>
 		<h1>🪑 Oturma Düzeni</h1>
 		<div class="header-actions">
-			<button type="button" onclick={saveToServer} disabled={saving} class="save-btn" class:saved>
-				{saved ? '✓ Kaydedildi' : saving ? 'Kaydediliyor…' : 'Kaydet'}
-			</button>
 			<button type="button" onclick={printLayout} class="print-btn">🖨 Yazdır</button>
 		</div>
 	</header>
 
 	{#if loading}
 		<div class="loading">Yükleniyor…</div>
-	{:else if !layout}
+	{:else if !layout || !box}
 		<div class="error-box">
 			<p>Bu etkinlik için oturma düzeni tanımlanmamış.</p>
 			<a href="/{token}">Portale Dön</a>
 		</div>
 	{:else}
 		<div class="canvas-help no-print">
-			<span>Bir koltuğa tıklayarak misafir adı girin. Yeşil = atanmış, gri = boş.</span>
+			<span>Koltukları görmek için bir masaya, misafir adı girmek için koltuğa tıklayın. Aynı masaya tekrar tıklayarak koltukları gizleyebilirsiniz.</span>
 		</div>
 
-		<div class="svg-wrap">
+		<div class="svg-wrap" bind:this={viewport}>
 			<svg
-				width={layout.canvas_width}
-				height={layout.canvas_height}
+				width={box.width}
+				height={box.height}
+				viewBox={`${box.left} ${box.top} ${box.width} ${box.height}`}
 				class="salon-svg"
-				role="img"
+				role="group"
 				aria-label="Salon oturma düzeni"
 			>
 				<rect width={layout.canvas_width} height={layout.canvas_height} rx="8" fill="#1a2540" />
@@ -201,11 +264,27 @@
 					<text x={layout.stage.x + layout.stage.width / 2} y={layout.stage.y + layout.stage.height / 2 + 5} text-anchor="middle" fill="#93c5fd" font-size="13" font-weight="900" letter-spacing="3">SAHNE</text>
 				</g>
 
-				{#each layout.tables as t}
-					<rect x={t.x} y={t.y} width={t.width} height={t.height} rx="6" fill="#1e40af" stroke="rgba(59,130,246,0.4)" stroke-width="1.5" />
-					<text x={t.x + t.width / 2} y={t.y + t.height / 2 - 7} text-anchor="middle" fill="#fff" font-size="10" font-weight="900">Masa {t.table_no}</text>
-					<text x={t.x + t.width / 2} y={t.y + t.height / 2 + 8} text-anchor="middle" fill="rgba(255,255,255,0.45)" font-size="8">{t.capacity} kişi</text>
+				{#each layout.tables as t (t.id)}
+					<g role="button" tabindex="0" aria-pressed={selectedId === t.id}
+						aria-label="Masa {t.table_no}, {t.capacity} kişi" class="table"
+						onclick={() => toggleTable(t)}
+						onkeydown={(e) => {
+							if (e.key === 'Enter' || e.key === ' ') {
+								e.preventDefault();
+								toggleTable(t);
+							}
+						}}>
+						<rect transform="rotate({angleOf(t)} {t.x + t.width / 2} {t.y + t.height / 2})" x={t.x} y={t.y} width={t.width} height={t.height}
+							rx={rectangular(t) ? 6 : t.width / 2} ry={rectangular(t) ? 6 : t.height / 2}
+							fill={selectedId === t.id ? '#854d0e' : '#1e40af'}
+							stroke={selectedId === t.id ? '#facc15' : '#3b82f6'} stroke-width="2" />
+						<text x={t.x + t.width / 2} y={t.y + t.height / 2 - 3} text-anchor="middle" fill="#fff" font-size="12" font-weight="900">Masa {t.table_no}</text>
+						<text x={t.x + t.width / 2} y={t.y + t.height / 2 + 12} text-anchor="middle" fill="#e2e8f0" font-size="10">{t.capacity} kişi</text>
+					</g>
+				{/each}
 
+				{#if selected}
+					{@const t = selected}
 					{#each seatPositions(t) as sp}
 						{@const guest = getGuest(t.id, sp.seat)}
 						{@const isAssigned = Boolean(guest)}
@@ -222,37 +301,35 @@
 							aria-label="Koltuk {sp.seat}: {guest || 'boş'}"
 							tabindex="0"
 						>
-							<circle cx={sp.x} cy={sp.y} r="13" fill={isAssigned ? '#16a34a' : '#334155'} stroke={isAssigned ? '#4ade80' : '#475569'} stroke-width="1.5" />
-							{#if isAssigned}
-								<text x={sp.x} y={sp.y + 4} text-anchor="middle" fill="#fff" font-size="7" font-weight="900">{guest.split(' ')[0].slice(0,7)}</text>
-							{:else}
-								<text x={sp.x} y={sp.y + 4} text-anchor="middle" fill="#64748b" font-size="8">{sp.seat}</text>
-							{/if}
+							<circle cx={sp.x} cy={sp.y} r={seatRadius(t)} fill={isAssigned ? '#16a34a' : '#334155'} stroke={isAssigned ? '#4ade80' : '#94a3b8'} stroke-width="1.5" />
+							<title>Koltuk {sp.seat} · {guest || 'Boş'}</title>
+							<text x={sp.x} y={sp.y + seatRadius(t) * 0.29} text-anchor="middle" fill="#fff" font-size={seatRadius(t) * 0.8} font-weight="800">{isAssigned ? guest.trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toLocaleUpperCase('tr') : sp.seat}</text>
 						</g>
 					{/each}
-				{/each}
+				{/if}
 			</svg>
 		</div>
 
 		<!-- Seat edit modal -->
 		{#if editingSeat}
 			<div class="modal-backdrop" onclick={(e) => {
-				if (e.target === e.currentTarget) editingSeat = null;
+				if (!saving && e.target === e.currentTarget) editingSeat = null;
 			}} onkeydown={(e) => {
-				if (e.key === 'Escape') editingSeat = null;
+				if (!saving && e.key === 'Escape') editingSeat = null;
 			}} role="dialog" aria-modal="true" aria-label="Koltuk düzenle" tabindex="-1">
 				<div class="modal" role="document">
 					<h3>Koltuk {editingSeat.seatNo} – Misafir</h3>
 					<input
-						bind:this={guestInputEl}
+						bind:this={guestInputEl} disabled={saving}
 						type="text"
 						placeholder="Misafir adı soyadı"
 						bind:value={guestInput}
-						onkeydown={(e) => e.key === 'Enter' && saveGuest()}
+						onkeydown={(e) => e.key === 'Enter' && !e.isComposing && !e.repeat && saveGuest()}
 					/>
+					{#if saveError}<p role="alert">{saveError}</p>{/if}
 					<div class="modal-actions">
-						<button type="button" class="modal-save" onclick={saveGuest}>Kaydet</button>
-						<button type="button" class="modal-cancel" onclick={() => (editingSeat = null)}>İptal</button>
+						<button type="button" class="modal-save" disabled={saving} onclick={saveGuest}>{saving ? 'Kaydediliyor…' : 'Kaydet'}</button>
+						<button type="button" class="modal-cancel" disabled={saving} onclick={() => (editingSeat = null)}>İptal</button>
 					</div>
 				</div>
 			</div>
@@ -297,25 +374,24 @@
 	.back-logo { width: 26px; height: 26px; object-fit: contain; filter: drop-shadow(0 0 6px rgba(197,155,49,0.5)); }
 	.header-actions { display: flex; gap: 0.65rem; }
 
-	.save-btn {
-		border: 0; border-radius: 8px; padding: 0.65rem 1.1rem;
-		background: #c59b31; color: #fff; font-weight: 900; cursor: pointer;
-	}
-	.save-btn.saved { background: #16a34a; }
-	.save-btn:disabled { opacity: 0.6; }
+	.modal [role="alert"] { margin: 0; color: #fca5a5; }
+	.modal button:disabled { opacity: 0.65; cursor: wait; }
 
 	.print-btn {
 		border: 1px solid rgba(226,232,240,0.15); border-radius: 8px; padding: 0.65rem 1.1rem;
 		background: rgba(226,232,240,0.08); color: #f8fafc; font-weight: 800; cursor: pointer;
 	}
 
-	.canvas-help { font-size: 0.82rem; color: #64748b; text-align: center; }
+	.canvas-help { font-size: 0.82rem; color: #b6c4d9; text-align: center; }
 
 	.loading { text-align: center; padding: 4rem; color: #64748b; }
 	.error-box { text-align: center; padding: 3rem; color: #94a3b8; }
 
 	.svg-wrap { overflow-x: auto; border-radius: 8px; border: 1px solid rgba(226,232,240,0.1); }
-	.salon-svg { display: block; max-width: 100%; }
+	.salon-svg { display: block; max-width: none; margin: auto; background: #121c32; }
+	.table { cursor: pointer; }
+	.table:hover rect, .table:focus-visible rect { stroke: #fde68a; }
+	.salon-svg text { user-select: none; }
 
 	.modal-backdrop {
 		position: fixed; inset: 0; background: rgba(0,0,0,0.65);

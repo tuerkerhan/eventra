@@ -2,12 +2,11 @@
 	import { page } from '$app/stores';
 	import { onMount } from 'svelte';
 	import { api, type SalonApi, type VenueLayoutApi } from '$lib/api';
-	import { activeSalonId, initActiveSalon } from '$lib/activeSalon';
+	import { activeSalonId, initActiveSalon, venueLayouts } from '$lib/activeSalon';
 
 	let { children } = $props();
 	let theme = $state<'dark' | 'light'>('dark');
 	let salonName = $state('');
-	let salons = $state<VenueLayoutApi[]>([]);
 
 	onMount(async () => {
 		// Apply saved prefs immediately from localStorage (no flash)
@@ -24,7 +23,7 @@
 			]);
 			salonName = s.name;
 			localStorage.setItem('eventra-salon-name', s.name);
-			salons = layouts;
+			$venueLayouts = layouts;
 			if ($activeSalonId && !layouts.some((layout) => layout.id === $activeSalonId)) {
 				activeSalonId.set(layouts[0]?.id ?? '');
 			}
@@ -68,10 +67,10 @@
 		</nav>
 
 		<div class="top-actions">
-			{#if salons.length > 0}
+			{#if $venueLayouts.length > 0}
 				<select class="salon-select" bind:value={$activeSalonId}>
 					<option value="">Tüm Salonlar</option>
-					{#each salons as s}
+					{#each $venueLayouts as s}
 						<option value={s.id}>{s.name}</option>
 					{/each}
 				</select>

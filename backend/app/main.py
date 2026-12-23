@@ -14,6 +14,7 @@ Base.metadata.create_all(bind=engine)
 
 # Column migrations for existing tables
 with engine.connect() as _conn:
+    _conn.execute(text("ALTER TABLE venue_tables ADD COLUMN IF NOT EXISTS rotation DOUBLE PRECISION NOT NULL DEFAULT 0"))
     _conn.execute(text("ALTER TABLE events ADD COLUMN IF NOT EXISTS portal_form_type_id TEXT"))
     _conn.execute(text("ALTER TABLE events ADD COLUMN IF NOT EXISTS portal_title TEXT DEFAULT 'Davetiniz'"))
     _conn.execute(text("ALTER TABLE events ADD COLUMN IF NOT EXISTS appointment_no INTEGER"))

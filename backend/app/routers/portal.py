@@ -11,6 +11,7 @@ from ..models import CustomerFormTypeField, Event, GuestSeating, OrgTypeField, P
 from ..notify import notify
 from ..portal_uploads import delete_submission_photos, portal_event_dir
 from ..schemas import (
+    GuestSeatIn,
     GuestSeatOut,
     OrgTypeFieldOut,
     PortalEventInfo,
@@ -270,6 +271,44 @@ def get_portal_seatings(token: str, layout_id: str, db: Session = Depends(get_db
         GuestSeating.event_id == event.id,
         GuestSeating.table_id.in_(table_ids)
     ).all()
+
+
+@router.patch("/{token}/layouts/{layout_id}/seatings", response_model=list[GuestSeatOut])
+@router.patch("/{token}/seatings", response_model=list[GuestSeatOut])
+def save_portal_seat(token: str, body: GuestSeatIn, layout_id: str | None = None, db: Session = Depends(get_db)):
+    event = _get_event_by_token(token, db)
+    if layout_id is not None:
+        if not event.portal_layout_permission or not any(r.layout_id == layout_id for r in event.layout_reservations):
+            raise HTTPException(status_code=403, detail="Salon düzeni erişimi yok")
+    else:
+        layout_id = event.layout_id
+
+    # Serialize simultaneous edits on the same table, including previously empty seats.
+    table = (
+        db.query(VenueTable)
+        .join(VenueLayout, VenueLayout.id == VenueTable.layout_id)
+        .filter(VenueLayout.salon_id == event.salon_id, VenueTable.layout_id == layout_id, VenueTable.id == body.table_id)
+        .with_for_update(of=VenueTable)
+        .first()
+    )
+    if not table or not 1 <= body.seat_no <= table.capacity:
+        raise HTTPException(status_code=409, detail="Oturma düzeni değişti. Sayfayı yenileyin.")
+
+    db.query(GuestSeating).filter(
+        GuestSeating.event_id == event.id,
+        GuestSeating.table_id == table.id,
+        GuestSeating.seat_no == body.seat_no,
+    ).delete(synchronize_session=False)
+    name = body.guest_name.strip()
+    if name:
+        db.add(GuestSeating(event_id=event.id, table_id=table.id, seat_no=body.seat_no, guest_name=name))
+    db.commit()
+    return (
+        db.query(GuestSeating)
+        .join(VenueTable, GuestSeating.table_id == VenueTable.id)
+        .filter(GuestSeating.event_id == event.id, VenueTable.layout_id == layout_id)
+        .all()
+    )
 
 
 @router.put("/{token}/layouts/{layout_id}/seatings", response_model=list[GuestSeatOut])
